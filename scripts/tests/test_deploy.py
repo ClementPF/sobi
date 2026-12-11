@@ -433,12 +433,12 @@ class DeployTests(unittest.TestCase):
         self.request_restart()
         self.deployer.deploy()
         stop = next(i for i, c in enumerate(self.calls) if c[-2:] == ["stop", "db"])
-        clear = next(i for i, c in enumerate(self.calls) if deploy.CLEAR_EMPTY_PG_LOCK in c)
+        clear = next(i for i, c in enumerate(self.calls) if deploy.CLEAR_STALE_PG_LOCK in c)
         recreate = self.calls.index(self.restart_calls()[0])
         self.assertLess(stop, clear)
         self.assertLess(clear, recreate)
         self.assertEqual(
-            self.calls[clear][-5:], ["--entrypoint", "sh", "db", "-c", deploy.CLEAR_EMPTY_PG_LOCK]
+            self.calls[clear][-5:], ["--entrypoint", "sh", "db", "-c", deploy.CLEAR_STALE_PG_LOCK]
         )
         self.assertIn("--no-deps", self.calls[clear])
 
@@ -449,29 +449,45 @@ class DeployTests(unittest.TestCase):
         self.deployer.deploy()
         self.assertEqual(len(self.restart_calls()), 1)
 
-    def test_clear_empty_lock_script_only_removes_an_empty_lock_file(self):
-        def run_script(content):
-            data = self.root / f"pgdata-{content is None}-{len(content or '')}"
+    def test_clear_stale_lock_script_removes_only_lock_files_without_a_pid(self):
+        def run_script(name, content):
+            data = self.root / f"pgdata-{name}"
             data.mkdir()
-            (data / "PG_VERSION").write_text("17\n")
+            (data / "PG_VERSION").write_bytes(b"17\n")
             if content is not None:
-                (data / "postmaster.pid").write_text(content)
+                (data / "postmaster.pid").write_bytes(content)
             output = subprocess.run(
-                ["sh", "-c", deploy.CLEAR_EMPTY_PG_LOCK], env={"PGDATA": str(data)},
+                ["sh", "-c", deploy.CLEAR_STALE_PG_LOCK], env={"PGDATA": str(data)},
                 capture_output=True, text=True, check=True,
             ).stdout
-            return output, (data / "postmaster.pid").exists(), (data / "PG_VERSION").exists()
+            self.assertTrue((data / "PG_VERSION").exists())
+            return output, (data / "postmaster.pid").exists()
 
-        output, lock_exists, data_kept = run_script("")
-        self.assertIn("Removed empty", output)
-        self.assertFalse(lock_exists)
-        self.assertTrue(data_kept)
-        output, lock_exists, _ = run_script("1\n/var/lib/postgresql/data\n")
-        self.assertIn("No empty postmaster.pid", output)
+        # A crash on a full disk leaves NUL bytes: Postgres reports bogus data "".
+        for name, content in (
+            ("nul", b"\0" * 64), ("empty", b""), ("blank", b"\n\n"), ("junk", b"abc\n"),
+        ):
+            output, lock_exists = run_script(name, content)
+            self.assertIn("Removed postmaster.pid without a valid PID", output, name)
+            self.assertFalse(lock_exists, name)
+        output, lock_exists = run_script(
+            "valid", b"123\n/var/lib/postgresql/data\n1765420000\n5432\n"
+        )
+        self.assertIn("Kept postmaster.pid with PID 123", output)
         self.assertTrue(lock_exists)
-        output, lock_exists, _ = run_script(None)
-        self.assertIn("No empty postmaster.pid", output)
+        output, lock_exists = run_script("missing", None)
+        self.assertIn("No postmaster.pid", output)
         self.assertFalse(lock_exists)
+
+    def test_failed_restart_report_includes_lock_cleanup_output(self):
+        self.marker.write_text(TARGET + "\n")
+        notifier = self.enable_notifications()
+        self.request_restart()
+        self.failure = "--force-recreate"
+        self.deployer.deploy()
+        body = notifier.send_message.call_args.args[1]
+        self.assertIn("Postgres lock cleanup:", body)
+        self.assertLess(body.index("Postgres lock cleanup:"), body.index("APFS volumes"))
 
     def test_no_or_invalid_restart_request_does_nothing(self):
         self.marker.write_text(TARGET + "\n")
