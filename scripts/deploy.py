@@ -2,6 +2,7 @@
 """Poll a trusted Git branch and deploy an already provisioned Compose stack."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 from http.client import HTTPException
 import json
@@ -14,6 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -26,7 +28,20 @@ RESTART_SERVICES = ("db", "api", "web")
 # Already pulled for the db service, so probing Docker's disk needs no download.
 DISK_PROBE_IMAGE = "postgres:17-alpine"
 DOCKER_DESKTOP_DATA = Path("Library/Containers/com.docker.docker/Data/vms/0/data")
-DU_TIMEOUT = 240
+DU_TIMEOUT = 180
+DOCKER_INFO = ["docker", "info", "--format", "{{.ServerVersion}}"]
+DOCKER_START_TIMEOUT = 240
+MIN_REPORTED_KB = 100 * 1024
+# The usual space hogs on a Mac, measured one by one: a single scan of the home folder
+# takes longer than a poll can wait.
+SPACE_SUSPECTS = (
+    ".Trash", "Downloads", "Desktop", "Documents", "Movies", "Pictures", "Music",
+    ".npm", ".cache", "Library/Caches", "Library/Developer", "Library/Application Support",
+    "Library/Containers", "Library/Group Containers", "Library/Mobile Documents",
+    "Library/Messages", "Library/Mail", "Library/Logs",
+)
+# Every APFS volume shares the disk: swap (VM) and system volumes count against free space.
+APFS_VOLUMES = ("/", "/System/Volumes/Data", "/System/Volumes/VM", "/System/Volumes/Preboot")
 # ntfy turns longer messages into attachments.
 NTFY_BODY_LIMIT = 3800
 
@@ -381,6 +396,7 @@ class Deployer:
         # Keep the state before the restart in deploy.log for diagnosis.
         self.try_run(self.compose + ["ps", "--all"])
         self.try_run(self.compose + ["logs", "--no-color", "--tail", "200", *services])
+        self.ensure_docker_running()
         self.free_docker_space()
         try:
             self.run(
@@ -404,33 +420,59 @@ class Deployer:
                 f"Recreated {', '.join(services)}: all services are healthy.",
             )
 
-    def try_run(self, command):
+    def try_run(self, command, check=True):
         try:
-            return self.run(command, capture=True)
+            return self.run(command, capture=True, check=check)
         except (DeploymentError, OSError) as error:
             details = getattr(error, "details", "")
             return f"({error})" + (f"\n{details}" if details else "")
 
-    def largest_folders(self, path, count=8):
-        # du exits nonzero on folders macOS privacy settings hide; its totals still count.
-        try:
-            output = self.run(
-                ["du", "-x", "-k", "-d", "1", str(path)],
-                capture=True, check=False, timeout=DU_TIMEOUT,
-            )
-        except (DeploymentError, OSError) as error:
-            return f"({error})"
+    def ensure_docker_running(self):
+        if not self.try_run(DOCKER_INFO).startswith("("):
+            return
+        self.logger.info("Docker daemon unreachable; starting Docker Desktop")
+        self.logger.info("%s", self.try_run(["open", "-g", "-a", "Docker"]))
+        deadline = time.monotonic() + DOCKER_START_TIMEOUT
+        while time.monotonic() < deadline:
+            time.sleep(5)
+            if not self.try_run(DOCKER_INFO).startswith("("):
+                self.logger.info("Docker Desktop is running")
+                return
+        self.logger.error(
+            "Docker Desktop did not start within %s seconds", DOCKER_START_TIMEOUT
+        )
+
+    def folder_sizes(self, paths):
+        def measure(path):
+            # du exits nonzero on folders macOS privacy settings hide; the total still counts.
+            try:
+                output = self.run(
+                    ["du", "-sk", str(path)], capture=True, check=False, timeout=DU_TIMEOUT
+                )
+            except (DeploymentError, OSError):
+                return path, None
+            size = output.partition("\t")[0]
+            return path, int(size) if size.isdigit() else None
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            sizes = list(pool.map(measure, [path for path in paths if path.exists()]))
+        home = Path.home()
+        # Folders too big to measure in time come first: they are the likeliest culprits.
         sizes = sorted(
-            (
-                (int(size), name) for size, _, name in
-                (line.partition("\t") for line in output.splitlines())
-                if size.isdigit() and name != str(path)
-            ),
-            reverse=True,
+            (entry for entry in sizes if entry[1] is None or entry[1] >= MIN_REPORTED_KB),
+            key=lambda entry: (entry[1] is not None, -(entry[1] or 0)),
         )
         return "\n".join(
-            f"{size / 1024 ** 2:6.1f}G {Path(name).name}" for size, name in sizes[:count]
-        ) or "(nothing readable)"
+            ("  >" + str(DU_TIMEOUT) + "s" if size is None else f"{size / 1024 ** 2:6.1f}G")
+            + " " + ("~/" + str(path.relative_to(home)) if path.is_relative_to(home) else str(path))
+            for path, size in sizes
+        ) or "(none found)"
+
+    def local_snapshots(self):
+        output = self.try_run(["tmutil", "listlocalsnapshots", "/"])
+        if output.startswith("("):
+            return output
+        return f"{sum('com.apple' in line for line in output.splitlines())} local snapshots"
 
     def free_docker_space(self):
         # Only rebuildable data: dangling images left by earlier deploys and the build
@@ -454,14 +496,16 @@ class Deployer:
         home = Path.home()
         sections = [
             "Containers:\n" + statuses,
-            "Host disk:\n" + self.try_run(["df", "-h", str(self.repo)]),
-            f"Largest in {home}:\n" + self.largest_folders(home),
-            "Largest in ~/Library:\n" + self.largest_folders(home / "Library"),
-            "Docker Desktop disk image and deploy backups:\n" + self.try_run(
-                ["du", "-sh", str(home / DOCKER_DESKTOP_DATA), str(self.backups)]
+            "APFS volumes (one shared disk):\n"
+            + self.try_run(["df", "-h", *APFS_VOLUMES], check=False),
+            "Swap: " + self.try_run(["sysctl", "-n", "vm.swapusage"]),
+            "Time Machine: " + self.local_snapshots(),
+            "Folder sizes:\n" + self.folder_sizes(
+                [home / DOCKER_DESKTOP_DATA, self.backups]
+                + [home / folder for folder in SPACE_SUSPECTS]
             ),
         ]
-        docker = self.try_run(["docker", "info", "--format", "{{.ServerVersion}}"])
+        docker = self.try_run(DOCKER_INFO)
         if docker.startswith("("):
             # Without a daemon every other Docker probe fails the same way.
             sections.append("Docker daemon:\n" + docker)

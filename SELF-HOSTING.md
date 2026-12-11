@@ -358,15 +358,18 @@ so the restart happens on the following poll, usually within two minutes. The de
    even if the restart fails.
 2. Writes `docker compose ps --all` and the last 200 log lines of `db`, `api` and `web` to
    `deploy.log`.
-3. Frees Docker disk space that can be rebuilt: dangling images left by earlier deploys
+3. Starts Docker Desktop (`open -g -a Docker`) if its daemon is unreachable, and waits up to
+   4 minutes for it.
+4. Frees Docker disk space that can be rebuilt: dangling images left by earlier deploys
    (`docker image prune`) and the build cache (`docker builder prune`). Tagged images,
    containers and volumes are kept. The next deploy rebuilds without cache.
-4. Recreates `db`, `api` and `web` from their existing images (`up -d --no-build --force-recreate
+5. Recreates `db`, `api` and `web` from their existing images (`up -d --no-build --force-recreate
    --wait`). Data stays in the volume. `cloudflared` is left alone.
-5. Sends the result through ntfy, if configured, and then continues with the normal poll. When
+6. Sends the result through ntfy, if configured, and then continues with the normal poll. When
    the restart fails, the message carries diagnostics that fit in one notification: each
-   container's status, host disk usage, the largest folders in the home folder and in
-   `~/Library`, the size of Docker Desktop's disk image and of the deploy backups, and either the
+   container's status, every APFS volume's usage (swap included), swap and local Time Machine
+   snapshots, the size of Docker Desktop's disk image, the deploy backups and the usual large
+   folders (over 100 MB, measured in parallel, slowest first), and either the
    Docker daemon's error or Docker's disk usage plus the last log lines of every service that is
    not healthy. Those log lines go to your ntfy topic, so keep it private.
 

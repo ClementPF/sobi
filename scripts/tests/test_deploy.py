@@ -61,6 +61,16 @@ class DeployTests(unittest.TestCase):
         self.service_logs = {}
         self.probe_failure = False
         self.daemon_down = False
+        self.docker_starts = False
+        self.clock = 0.0
+
+        def sleep(seconds):
+            self.clock += seconds
+
+        for name, fake in (("sleep", sleep), ("monotonic", lambda: self.clock)):
+            patcher = patch.object(deploy.time, name, side_effect=fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.runner = patch.object(self.deployer, "run", side_effect=self.run_command)
         self.runner.start()
         self.addCleanup(self.runner.stop)
@@ -73,9 +83,18 @@ class DeployTests(unittest.TestCase):
             error = deploy.DeploymentError(f"{command[0]} {command[1]} failed (exit 1)")
             error.details = "Cannot connect to the Docker daemon"
             raise error
-        if command[0] == "du" and "-d" in command:
+        if command[0] == "open":
+            if self.docker_starts:
+                self.daemon_down = False
+            return ""
+        if command[:2] == ["du", "-sk"]:
+            self.assertFalse(kwargs["check"])
+            self.assertEqual(kwargs["timeout"], deploy.DU_TIMEOUT)
             path = command[-1]
-            return f"100\t{path}/small\n9000000\t{path}/big\n9000100\t{path}"
+            if path.endswith("Library/Developer"):
+                raise deploy.DeploymentError("du -sk timed out")
+            size = 9000000 if path.endswith("Library/Caches") else 100
+            return f"{size}\t{path}"
         if "--format" in command and "ps" in command:
             return self.statuses
         if "logs" in command and "--tail" in command and "40" in command:
@@ -339,7 +358,8 @@ class DeployTests(unittest.TestCase):
         title, body = notifier.send_message.call_args.args
         self.assertEqual(title, "Sobi restart 2026-12-11-1 failed")
         self.assertIn("api: Exited (1)", body)
-        self.assertIn("Host disk:", body)
+        self.assertIn("APFS volumes (one shared disk):", body)
+        self.assertNotIn("0.0G", body)
         self.assertIn("Docker disk:", body)
         self.assertIn("api logs:", body)
         self.assertTrue(body.rstrip().endswith("ENOSPC: no space left on device"))
@@ -355,25 +375,48 @@ class DeployTests(unittest.TestCase):
         title, body = notifier.send_message.call_args.args
         self.assertEqual(title, "Sobi restart 2026-12-11-1 failed")
         self.assertIn("Cannot connect to the Docker daemon", body)
-        self.assertIn("Largest in ~/Library:", body)
-        self.assertIn("8.6G big", body)
-        self.assertLess(body.index("8.6G big"), body.index("0.0G small"))
+        self.assertIn("APFS volumes (one shared disk):", body)
+        self.assertIn("Swap: ", body)
+        self.assertIn("Time Machine: ", body)
         self.assertNotIn("logs:", body)
         self.assertFalse(any("run" in command and "--entrypoint" in command
                              for command in self.calls))
-        du_calls = [command for command in self.calls if command[0] == "du"]
-        self.assertTrue(any(str(Path.home() / "Library") in command for command in du_calls))
+        self.assertTrue(any(command[:2] == ["df", "-h"] and "/System/Volumes/VM" in command
+                            for command in self.calls))
 
-    def test_largest_folders_tolerates_du_permission_errors_and_timeouts(self):
-        self.runner.stop()
-        with patch.object(self.deployer, "run", return_value="12\t/x/a\n12\t/x") as run:
-            self.assertEqual(self.deployer.largest_folders(Path("/x")), "   0.0G a")
-        self.assertFalse(run.call_args.kwargs["check"])
-        self.assertEqual(run.call_args.kwargs["timeout"], deploy.DU_TIMEOUT)
-        with patch.object(self.deployer, "run",
-                          side_effect=deploy.DeploymentError("du -x timed out")):
-            self.assertEqual(self.deployer.largest_folders(Path("/x")), "(du -x timed out)")
-        self.runner.start()
+    def test_folder_sizes_list_timeouts_first_then_largest(self):
+        home = Path.home()
+        report = self.deployer.folder_sizes([
+            home / "Library/Caches", home / "Library/Developer", home, self.root / "missing",
+        ])
+        lines = report.splitlines()
+        self.assertEqual(lines[0].split(), [f">{deploy.DU_TIMEOUT}s", "~/Library/Developer"])
+        self.assertEqual(lines[1].split(), ["8.6G", "~/Library/Caches"])
+        self.assertEqual(len(lines), 2)
+        self.assertNotIn("missing", report)
+
+    def test_starts_docker_desktop_and_waits_before_restarting(self):
+        self.marker.write_text(TARGET + "\n")
+        self.request_restart()
+        self.daemon_down = True
+        self.docker_starts = True
+        self.deployer.deploy()
+        commands = [command[:2] for command in self.calls]
+        opened = commands.index(["open", "-g"])
+        self.assertEqual(self.calls[opened], ["open", "-g", "-a", "Docker"])
+        self.assertLess(opened, commands.index(["docker", "image"]))
+        self.assertEqual(len(self.restart_calls()), 1)
+        self.assertEqual(self.clock, 5)
+
+    def test_docker_desktop_start_gives_up_after_timeout(self):
+        self.marker.write_text(TARGET + "\n")
+        self.request_restart()
+        self.daemon_down = True
+        self.deployer.deploy()
+        self.assertGreaterEqual(self.clock, deploy.DOCKER_START_TIMEOUT)
+        self.assertLess(self.clock, deploy.DOCKER_START_TIMEOUT + 10)
+        self.assertTrue(any("did not start" in str(call)
+                            for call in self.logger.error.call_args_list))
 
     def test_diagnostics_survive_failing_probes(self):
         self.marker.write_text(TARGET + "\n")
