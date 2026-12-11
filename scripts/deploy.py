@@ -31,6 +31,11 @@ DOCKER_DESKTOP_DATA = Path("Library/Containers/com.docker.docker/Data/vms/0/data
 DU_TIMEOUT = 180
 DOCKER_INFO = ["docker", "info", "--format", "{{.ServerVersion}}"]
 DOCKER_START_TIMEOUT = 240
+CLEAR_EMPTY_PG_LOCK = (
+    'lock="$PGDATA/postmaster.pid"; '
+    'if [ -f "$lock" ] && [ ! -s "$lock" ]; then rm "$lock" && echo "Removed empty $lock"; '
+    'else echo "No empty postmaster.pid to remove"; fi'
+)
 MIN_REPORTED_KB = 100 * 1024
 # The usual space hogs on a Mac, measured one by one: a single scan of the home folder
 # takes longer than a poll can wait.
@@ -398,6 +403,7 @@ class Deployer:
         self.try_run(self.compose + ["logs", "--no-color", "--tail", "200", *services])
         self.ensure_docker_running()
         self.free_docker_space()
+        self.clear_empty_postgres_lock()
         try:
             self.run(
                 self.compose
@@ -473,6 +479,17 @@ class Deployer:
         if output.startswith("("):
             return output
         return f"{sum('com.apple' in line for line in output.splitlines())} local snapshots"
+
+    def clear_empty_postgres_lock(self):
+        # A disk that fills up while Postgres runs can leave an empty postmaster.pid, and
+        # Postgres then refuses to start ("bogus data in lock file"). With db stopped, an
+        # empty lock file cannot belong to a live server; anything else is left alone.
+        self.logger.info("%s", self.try_run(self.compose + ["stop", "db"]))
+        self.logger.info("%s", self.try_run(
+            self.compose
+            + ["run", "--rm", "--no-deps", "-T", "--entrypoint", "sh", "db", "-c",
+               CLEAR_EMPTY_PG_LOCK]
+        ))
 
     def free_docker_space(self):
         # Only rebuildable data: dangling images left by earlier deploys and the build

@@ -379,8 +379,7 @@ class DeployTests(unittest.TestCase):
         self.assertIn("Swap: ", body)
         self.assertIn("Time Machine: ", body)
         self.assertNotIn("logs:", body)
-        self.assertFalse(any("run" in command and "--entrypoint" in command
-                             for command in self.calls))
+        self.assertFalse(any(deploy.DISK_PROBE_IMAGE in command for command in self.calls))
         self.assertTrue(any(command[:2] == ["df", "-h"] and "/System/Volumes/VM" in command
                             for command in self.calls))
 
@@ -428,6 +427,51 @@ class DeployTests(unittest.TestCase):
         body = notifier.send_message.call_args.args[1]
         self.assertIn("simulated probe failure", body)
         self.assertLessEqual(len(body), deploy.NTFY_BODY_LIMIT)
+
+    def test_restart_stops_db_and_clears_empty_lock_before_recreating(self):
+        self.marker.write_text(TARGET + "\n")
+        self.request_restart()
+        self.deployer.deploy()
+        stop = next(i for i, c in enumerate(self.calls) if c[-2:] == ["stop", "db"])
+        clear = next(i for i, c in enumerate(self.calls) if deploy.CLEAR_EMPTY_PG_LOCK in c)
+        recreate = self.calls.index(self.restart_calls()[0])
+        self.assertLess(stop, clear)
+        self.assertLess(clear, recreate)
+        self.assertEqual(
+            self.calls[clear][-5:], ["--entrypoint", "sh", "db", "-c", deploy.CLEAR_EMPTY_PG_LOCK]
+        )
+        self.assertIn("--no-deps", self.calls[clear])
+
+    def test_lock_cleanup_failure_does_not_block_restart(self):
+        self.marker.write_text(TARGET + "\n")
+        self.request_restart()
+        self.failure = "--entrypoint"
+        self.deployer.deploy()
+        self.assertEqual(len(self.restart_calls()), 1)
+
+    def test_clear_empty_lock_script_only_removes_an_empty_lock_file(self):
+        def run_script(content):
+            data = self.root / f"pgdata-{content is None}-{len(content or '')}"
+            data.mkdir()
+            (data / "PG_VERSION").write_text("17\n")
+            if content is not None:
+                (data / "postmaster.pid").write_text(content)
+            output = subprocess.run(
+                ["sh", "-c", deploy.CLEAR_EMPTY_PG_LOCK], env={"PGDATA": str(data)},
+                capture_output=True, text=True, check=True,
+            ).stdout
+            return output, (data / "postmaster.pid").exists(), (data / "PG_VERSION").exists()
+
+        output, lock_exists, data_kept = run_script("")
+        self.assertIn("Removed empty", output)
+        self.assertFalse(lock_exists)
+        self.assertTrue(data_kept)
+        output, lock_exists, _ = run_script("1\n/var/lib/postgresql/data\n")
+        self.assertIn("No empty postmaster.pid", output)
+        self.assertTrue(lock_exists)
+        output, lock_exists, _ = run_script(None)
+        self.assertIn("No empty postmaster.pid", output)
+        self.assertFalse(lock_exists)
 
     def test_no_or_invalid_restart_request_does_nothing(self):
         self.marker.write_text(TARGET + "\n")
