@@ -24,6 +24,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 # Changing this file's token on the deployed branch makes the poller recreate the stack once.
 RESTART_REQUEST = Path("scripts/restart-request")
+# Changing this file's token sends one status report through ntfy; nothing is restarted.
+STATUS_REQUEST = Path("scripts/status-request")
 RESTART_SERVICES = ("db", "api", "web")
 # Already pulled for the db service, so probing Docker's disk needs no download.
 DISK_PROBE_IMAGE = "postgres:17-alpine"
@@ -392,19 +394,66 @@ class Deployer:
                 "successful deployment is unchanged."
             )
 
-    def handle_restart_request(self):
-        request = self.repo / RESTART_REQUEST
+    def claim_request(self, request, handled_name):
+        """Return a request's token the first time it is seen, recording it as handled."""
+        request = self.repo / request
         if not request.exists():
-            return
+            return None
         token = request.read_text().strip()
-        handled = self.state / "restart-handled"
+        handled = self.state / handled_name
         if handled.exists() and handled.read_text().strip() == token:
-            return
+            return None
         if not re.fullmatch(r"[-_.:A-Za-z0-9]{1,64}", token):
-            self.logger.warning("Ignoring invalid restart request in %s", RESTART_REQUEST)
-            return
-        # Record first: a failing restart must not repeat on every poll.
+            self.logger.warning("Ignoring invalid request in %s", request.name)
+            return None
+        # Record first: a failing request must not repeat on every poll.
         self.write_text(handled, token + "\n")
+        return token
+
+    def handle_status_request(self):
+        token = self.claim_request(STATUS_REQUEST, "status-handled")
+        if token is None:
+            return
+        report = self.status_report()
+        self.logger.info("Status request %s:\n%s", token, report)
+        if self.notifier:
+            self.notifier.send_message(f"Sobi status {token}", report)
+
+    def status_report(self):
+        containers = self.try_run(
+            self.compose
+            + ["ps", "--all", "--format", "{{.Service}}: {{.Status}}", *RESTART_SERVICES]
+        )
+        lan_ip = next(
+            (
+                address for address in (
+                    self.try_run(["ipconfig", "getifaddr", interface])
+                    for interface in ("en0", "en1")
+                )
+                if re.fullmatch(r"[0-9.]+", address)
+            ),
+            "unknown",
+        )
+        ssh = "open" if self.port_open("127.0.0.1", 22) else "closed"
+        return "\n\n".join([
+            "Containers:\n" + containers,
+            "Disk:\n" + self.try_run(["df", "-h", str(self.repo)]),
+            f"LAN IP: {lan_ip}",
+            # Remote Login (macOS SSH) listens on port 22; closed means it is turned off.
+            f"SSH (Remote Login) port 22: {ssh}",
+        ])
+
+    def port_open(self, host, port):
+        try:
+            self.run(["nc", "-z", "-G", "3", host, str(port)], capture=True)
+        except (DeploymentError, OSError):
+            return False
+        return True
+
+    def handle_restart_request(self):
+        token = self.claim_request(RESTART_REQUEST, "restart-handled")
+        if token is None:
+            return
         services = list(RESTART_SERVICES)
         self.logger.info("Restart request %s: recreating %s", token, ", ".join(services))
         # Keep the state before the restart in deploy.log for diagnosis.
@@ -584,6 +633,7 @@ class Deployer:
         # Before the already-deployed exit: the poll that fast-forwards to a new request
         # still runs the previous deploy.py, so the request is acted on by a later poll.
         self.handle_restart_request()
+        self.handle_status_request()
         if marker.exists() and marker.read_text().strip() == target:
             self.logger.info("Already deployed %s; nothing to do", target)
             return

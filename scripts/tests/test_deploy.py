@@ -489,6 +489,58 @@ class DeployTests(unittest.TestCase):
         self.assertIn("Postgres lock cleanup:", body)
         self.assertLess(body.index("Postgres lock cleanup:"), body.index("APFS volumes"))
 
+    def request_status(self, token="status-1"):
+        (self.repo / "scripts").mkdir(exist_ok=True)
+        (self.repo / deploy.STATUS_REQUEST).write_text(token + "\n")
+
+    def test_status_request_reports_once_without_restarting(self):
+        self.marker.write_text(TARGET + "\n")
+        notifier = self.enable_notifications()
+        self.request_status()
+        self.deployer.deploy()
+        self.deployer.deploy()
+        notifier.send_message.assert_called_once()
+        title, body = notifier.send_message.call_args.args
+        self.assertEqual(title, "Sobi status status-1")
+        self.assertIn("Containers:", body)
+        self.assertIn("SSH (Remote Login) port 22: open", body)
+        self.assertFalse(self.restart_calls())
+        self.assertFalse(any(c[-2:] == ["stop", "db"] for c in self.calls))
+        self.assertFalse(any("prune" in c for c in self.calls))
+        self.assertIn(["nc", "-z", "-G", "3", "127.0.0.1", "22"], self.calls)
+        self.assertEqual((self.state / "status-handled").read_text().strip(), "status-1")
+
+    def test_status_reports_closed_ssh_and_lan_ip(self):
+        self.marker.write_text(TARGET + "\n")
+        notifier = self.enable_notifications()
+        self.request_status()
+        self.failure = "nc"
+        original = self.run_command
+
+        def with_ip(command, **kwargs):
+            if command[:2] == ["ipconfig", "getifaddr"] and command[-1] == "en0":
+                self.calls.append(command)
+                return "192.168.1.16"
+            return original(command, **kwargs)
+
+        self.deployer.run.side_effect = with_ip
+        self.deployer.deploy()
+        body = notifier.send_message.call_args.args[1]
+        self.assertIn("SSH (Remote Login) port 22: closed", body)
+        self.assertIn("LAN IP: 192.168.1.16", body)
+
+    def test_restart_and_status_tokens_are_independent(self):
+        self.marker.write_text(TARGET + "\n")
+        notifier = self.enable_notifications()
+        self.request_restart()
+        self.deployer.deploy()
+        self.assertEqual(len(self.restart_calls()), 1)
+        self.request_status()
+        self.deployer.deploy()
+        self.assertEqual(len(self.restart_calls()), 1)
+        titles = [call.args[0] for call in notifier.send_message.call_args_list]
+        self.assertEqual(titles, ["Sobi restart 2026-12-11-1", "Sobi status status-1"])
+
     def test_no_or_invalid_restart_request_does_nothing(self):
         self.marker.write_text(TARGET + "\n")
         self.deployer.deploy()
