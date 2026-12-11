@@ -5,8 +5,16 @@
 # .env.production feeds interpolation.
 name: sobi-prod
 
+# Docker keeps container logs unbounded by default; a long-running api can fill the disk.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: '3'
+
 services:
   db:
+    logging: *logging
     image: postgres:17-alpine
     restart: unless-stopped
     environment:
@@ -23,6 +31,7 @@ services:
       start_period: 10s
 
   api:
+    logging: *logging
     build:
       context: .
       target: prod
@@ -48,6 +57,7 @@ services:
       start_period: 20s
 
   web:
+    logging: *logging
     build:
       context: .
       dockerfile: docker/web/Dockerfile
@@ -63,6 +73,7 @@ services:
       retries: 6
 
   cloudflared:
+    logging: *logging
     image: cloudflare/cloudflared:latest
     profiles: ['tunnel']
     restart: unless-stopped
