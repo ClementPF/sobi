@@ -384,6 +384,19 @@ Container logs are capped at 3 files of 10 MB per service (`x-logging` in
 This needs a running Docker Desktop and the polling job. It cannot restart a host that is
 frozen or asleep.
 
+### Check status remotely
+
+To get a status report without restarting anything, change the token in
+`scripts/status-request` (same format as the restart token) and merge it. The poll after the one
+that pulls the change sends one ntfy message with:
+
+- the status of `db`, `api` and `web`
+- disk usage
+- the host's LAN IP
+- whether port 22 answers on the host, which tells you if macOS Remote Login (SSH) is on
+
+Like restart tokens, each token is handled once.
+
 ### Test the deployment script
 
 These tests mock deployment operations and use a temporary Git repository for checkout checks.
