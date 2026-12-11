@@ -57,6 +57,9 @@ class DeployTests(unittest.TestCase):
         self.expected_marker = PREVIOUS
         self.images = dict(OLD_IMAGES)
         self.new_images = None
+        self.statuses = "db: Up (healthy)\napi: Up (healthy)\nweb: Up (healthy)"
+        self.service_logs = {}
+        self.probe_failure = False
         self.runner = patch.object(self.deployer, "run", side_effect=self.run_command)
         self.runner.start()
         self.addCleanup(self.runner.stop)
@@ -65,6 +68,16 @@ class DeployTests(unittest.TestCase):
         self.calls.append(command)
         if self.failure and self.failure in command:
             raise deploy.DeploymentError("simulated command failure")
+        if "--format" in command and "ps" in command:
+            return self.statuses
+        if "logs" in command and "--tail" in command and "40" in command:
+            if self.probe_failure:
+                raise deploy.DeploymentError("simulated probe failure")
+            return self.service_logs.get(command[-1], "")
+        if command[:2] in (["df", "-h"], ["docker", "system"]) or "--entrypoint" in command:
+            if self.probe_failure:
+                raise deploy.DeploymentError("simulated probe failure")
+            return "Filesystem Size Used Avail Use%\n/dev/disk 100G 100G 0 100%"
         if command[0] == "git":
             if command[1] == "status":
                 return "?? local-file" if self.dirty else ""
@@ -278,8 +291,63 @@ class DeployTests(unittest.TestCase):
         self.marker.write_text(TARGET + "\n")
         self.deployer.deploy()
         self.assertEqual(len(self.restart_calls()), 1)
-        self.logger.error.assert_called_once()
+        self.assertEqual(self.logger.error.call_count, 2)
         self.assertTrue(any("build" in command for command in self.calls))
+
+    def test_restart_prunes_only_rebuildable_data_before_recreating(self):
+        self.marker.write_text(TARGET + "\n")
+        self.request_restart()
+        self.deployer.deploy()
+        prunes = [command for command in self.calls if "prune" in command]
+        self.assertEqual(prunes, [
+            ["docker", "image", "prune", "--force"],
+            ["docker", "builder", "prune", "--force"],
+        ])
+        self.assertLess(
+            self.calls.index(prunes[-1]), self.calls.index(self.restart_calls()[0])
+        )
+        self.assertFalse(any("volume" in command or "--all" in command and "prune" in command
+                             for command in self.calls))
+
+    def test_prune_failure_does_not_block_restart(self):
+        self.marker.write_text(TARGET + "\n")
+        self.request_restart()
+        self.failure = "prune"
+        self.deployer.deploy()
+        self.assertEqual(len(self.restart_calls()), 1)
+
+    def test_failed_restart_sends_diagnostics_for_unhealthy_services(self):
+        self.marker.write_text(TARGET + "\n")
+        notifier = self.enable_notifications()
+        self.request_restart()
+        self.failure = "--force-recreate"
+        self.statuses = (
+            "db: Up 3 minutes (healthy)\n"
+            "api: Exited (1) 2 minutes ago\n"
+            "web: Up 3 minutes (healthy)"
+        )
+        self.service_logs = {"api": "boot\n" * 2000 + "ENOSPC: no space left on device"}
+        self.deployer.deploy()
+        title, body = notifier.send_message.call_args.args
+        self.assertEqual(title, "Sobi restart 2026-12-11-1 failed")
+        self.assertIn("api: Exited (1)", body)
+        self.assertIn("Host disk:", body)
+        self.assertIn("Docker disk:", body)
+        self.assertIn("api logs:", body)
+        self.assertTrue(body.rstrip().endswith("ENOSPC: no space left on device"))
+        self.assertNotIn("db logs:", body)
+        self.assertLessEqual(len(body), deploy.NTFY_BODY_LIMIT)
+
+    def test_diagnostics_survive_failing_probes(self):
+        self.marker.write_text(TARGET + "\n")
+        notifier = self.enable_notifications()
+        self.request_restart()
+        self.failure = "--force-recreate"
+        self.probe_failure = True
+        self.deployer.deploy()
+        body = notifier.send_message.call_args.args[1]
+        self.assertIn("simulated probe failure", body)
+        self.assertLessEqual(len(body), deploy.NTFY_BODY_LIMIT)
 
     def test_no_or_invalid_restart_request_does_nothing(self):
         self.marker.write_text(TARGET + "\n")

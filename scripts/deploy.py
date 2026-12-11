@@ -23,6 +23,14 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 # Changing this file's token on the deployed branch makes the poller recreate the stack once.
 RESTART_REQUEST = Path("scripts/restart-request")
 RESTART_SERVICES = ("db", "api", "web")
+# Already pulled for the db service, so probing Docker's disk needs no download.
+DISK_PROBE_IMAGE = "postgres:17-alpine"
+# ntfy turns longer messages into attachments.
+NTFY_BODY_LIMIT = 3800
+
+
+def fit_tail(text, limit):
+    return text if len(text) <= limit else "…" + text[-(limit - 1):]
 
 
 class DeploymentError(Exception):
@@ -364,10 +372,11 @@ class Deployer:
         self.write_text(handled, token + "\n")
         services = list(RESTART_SERVICES)
         self.logger.info("Restart request %s: recreating %s", token, ", ".join(services))
+        # Keep the state before the restart in deploy.log for diagnosis.
+        self.try_run(self.compose + ["ps", "--all"])
+        self.try_run(self.compose + ["logs", "--no-color", "--tail", "200", *services])
+        self.free_docker_space()
         try:
-            # Keep the state before the restart in deploy.log for diagnosis.
-            self.run(self.compose + ["ps", "--all"])
-            self.run(self.compose + ["logs", "--no-color", "--tail", "200", *services])
             self.run(
                 self.compose
                 + [
@@ -375,15 +384,69 @@ class Deployer:
                     "--wait-timeout", str(self.health_timeout), *services,
                 ]
             )
-            outcome = "all services are healthy."
-            self.logger.info("Restart request %s: %s", token, outcome)
         except DeploymentError as error:
-            outcome = f"failed ({error}). See deploy.log."
-            self.logger.error("Restart request %s %s", token, outcome)
+            self.logger.error("Restart request %s failed: %s", token, error)
+            report = self.restart_diagnostics(services)
+            self.logger.error("Restart diagnostics:\n%s", report)
+            if self.notifier:
+                self.notifier.send_message(f"Sobi restart {token} failed", report)
+            return
+        self.logger.info("Restart request %s: all services are healthy", token)
         if self.notifier:
             self.notifier.send_message(
-                f"Sobi restart {token}", f"Recreated {', '.join(services)}: {outcome}"
+                f"Sobi restart {token}",
+                f"Recreated {', '.join(services)}: all services are healthy.",
             )
+
+    def try_run(self, command):
+        try:
+            return self.run(command, capture=True)
+        except (DeploymentError, OSError) as error:
+            return f"({error})"
+
+    def free_docker_space(self):
+        # Only rebuildable data: dangling images left by earlier deploys and the build
+        # cache. Tagged images, containers and volumes (the database) are kept.
+        self.logger.info("Freeing Docker disk space before the restart")
+        for command in (
+            ["docker", "image", "prune", "--force"],
+            ["docker", "builder", "prune", "--force"],
+        ):
+            self.logger.info("%s", self.try_run(command))
+
+    def restart_diagnostics(self, services):
+        statuses = self.try_run(
+            self.compose
+            + ["ps", "--all", "--format", "{{.Service}}: {{.Status}}", *services]
+        )
+        failing = [
+            service for service in services
+            if not re.search(rf"^{service}: Up .*\(healthy\)", statuses, re.MULTILINE)
+        ]
+        sections = [
+            "Containers:\n" + statuses,
+            "Host disk:\n" + self.try_run(["df", "-h", str(self.repo)]),
+            # A container's root filesystem shows how full Docker's own disk is.
+            "Docker disk:\n" + self.try_run([
+                "docker", "run", "--rm", "--pull", "never", "--entrypoint", "df",
+                DISK_PROBE_IMAGE, "-h", "/",
+            ]),
+            "Docker usage:\n" + self.try_run(["docker", "system", "df"]),
+        ]
+        summary = "\n\n".join(sections)
+        logs = {
+            service: self.try_run(
+                self.compose + ["logs", "--no-color", "--tail", "40", service]
+            )
+            for service in failing
+        }
+        if not logs:
+            return fit_tail(summary, NTFY_BODY_LIMIT)
+        summary = summary[: NTFY_BODY_LIMIT // 2]
+        budget = (NTFY_BODY_LIMIT - len(summary)) // len(logs) - 20
+        return summary + "".join(
+            f"\n\n{service} logs:\n{fit_tail(text, budget)}" for service, text in logs.items()
+        )
 
     def deploy(self):
         # State must not accidentally suppress deployments for another checkout.

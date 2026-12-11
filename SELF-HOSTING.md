@@ -358,9 +358,18 @@ so the restart happens on the following poll, usually within two minutes. The de
    even if the restart fails.
 2. Writes `docker compose ps --all` and the last 200 log lines of `db`, `api` and `web` to
    `deploy.log`.
-3. Recreates `db`, `api` and `web` from their existing images (`up -d --no-build --force-recreate
+3. Frees Docker disk space that can be rebuilt: dangling images left by earlier deploys
+   (`docker image prune`) and the build cache (`docker builder prune`). Tagged images,
+   containers and volumes are kept. The next deploy rebuilds without cache.
+4. Recreates `db`, `api` and `web` from their existing images (`up -d --no-build --force-recreate
    --wait`). Data stays in the volume. `cloudflared` is left alone.
-4. Sends the result through ntfy, if configured, and then continues with the normal poll.
+5. Sends the result through ntfy, if configured, and then continues with the normal poll. When
+   the restart fails, the message carries diagnostics that fit in one notification: each
+   container's status, host and Docker disk usage, and the last log lines of every service
+   that is not healthy. Those log lines go to your ntfy topic, so keep it private.
+
+Container logs are capped at 3 files of 10 MB per service (`x-logging` in
+`docker-compose.prod.yml`); a restart request also applies that cap to running containers.
 
 This needs a running Docker Desktop and the polling job. It cannot restart a host that is
 frozen or asleep.
