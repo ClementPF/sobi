@@ -365,8 +365,10 @@ so the restart happens on the following poll, usually within two minutes. The de
    --wait`). Data stays in the volume. `cloudflared` is left alone.
 5. Sends the result through ntfy, if configured, and then continues with the normal poll. When
    the restart fails, the message carries diagnostics that fit in one notification: each
-   container's status, host and Docker disk usage, and the last log lines of every service
-   that is not healthy. Those log lines go to your ntfy topic, so keep it private.
+   container's status, host disk usage, the largest folders in the home folder and in
+   `~/Library`, the size of Docker Desktop's disk image and of the deploy backups, and either the
+   Docker daemon's error or Docker's disk usage plus the last log lines of every service that is
+   not healthy. Those log lines go to your ntfy topic, so keep it private.
 
 Container logs are capped at 3 files of 10 MB per service (`x-logging` in
 `docker-compose.prod.yml`); a restart request also applies that cap to running containers.
