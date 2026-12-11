@@ -239,6 +239,56 @@ class DeployTests(unittest.TestCase):
         self.assertFalse(any("build" in command for command in self.calls))
         self.assertFalse((self.state / "backups").exists())
 
+    def request_restart(self, token="2026-12-11-1"):
+        (self.repo / "scripts").mkdir(exist_ok=True)
+        (self.repo / deploy.RESTART_REQUEST).write_text(token + "\n")
+
+    def restart_calls(self):
+        return [command for command in self.calls if "--force-recreate" in command]
+
+    def test_restart_request_recreates_stack_once_even_when_already_deployed(self):
+        self.marker.write_text(TARGET + "\n")
+        notifier = self.enable_notifications()
+        self.request_restart()
+        self.deployer.deploy()
+        self.deployer.deploy()
+        restarts = self.restart_calls()
+        self.assertEqual(len(restarts), 1)
+        self.assertEqual(restarts[0][-3:], ["db", "api", "web"])
+        self.assertIn("--no-build", restarts[0])
+        self.assertTrue(any("logs" in command for command in self.calls))
+        self.assertEqual((self.state / "restart-handled").read_text().strip(), "2026-12-11-1")
+        notifier.send_message.assert_called_once()
+        self.assertIn("healthy", notifier.send_message.call_args.args[1])
+        self.assertFalse(any("build" in command for command in self.calls))
+
+    def test_new_restart_token_restarts_again(self):
+        self.marker.write_text(TARGET + "\n")
+        self.request_restart("one")
+        self.deployer.deploy()
+        self.request_restart("two")
+        self.deployer.deploy()
+        self.assertEqual(len(self.restart_calls()), 2)
+
+    def test_failed_restart_is_not_retried_and_deployment_continues(self):
+        self.request_restart()
+        self.failure = "--force-recreate"
+        self.deployer.deploy()
+        self.failure = None
+        self.marker.write_text(TARGET + "\n")
+        self.deployer.deploy()
+        self.assertEqual(len(self.restart_calls()), 1)
+        self.logger.error.assert_called_once()
+        self.assertTrue(any("build" in command for command in self.calls))
+
+    def test_no_or_invalid_restart_request_does_nothing(self):
+        self.marker.write_text(TARGET + "\n")
+        self.deployer.deploy()
+        self.request_restart("not valid; rm -rf /")
+        self.deployer.deploy()
+        self.assertFalse(self.restart_calls())
+        self.assertFalse((self.state / "restart-handled").exists())
+
     def test_no_marker_triggers_initial_deployment(self):
         self.marker.unlink()
         self.expected_marker = None
