@@ -25,6 +25,8 @@ RESTART_REQUEST = Path("scripts/restart-request")
 RESTART_SERVICES = ("db", "api", "web")
 # Already pulled for the db service, so probing Docker's disk needs no download.
 DISK_PROBE_IMAGE = "postgres:17-alpine"
+DOCKER_DESKTOP_DATA = Path("Library/Containers/com.docker.docker/Data/vms/0/data")
+DU_TIMEOUT = 240
 # ntfy turns longer messages into attachments.
 NTFY_BODY_LIMIT = 3800
 
@@ -152,7 +154,9 @@ class Deployer:
             self.compose.extend(["-f", str(self.repo / file)])
         self.compose.extend(["--env-file", str(self.repo / args.env_file)])
 
-    def run(self, command, *, capture=False, stdout=None, stdin=None, timeout=None):
+    def run(
+        self, command, *, capture=False, stdout=None, stdin=None, timeout=None, check=True
+    ):
         env = os.environ.copy()
         env["GIT_TERMINAL_PROMPT"] = "0"
         env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=15")
@@ -192,10 +196,12 @@ class Deployer:
                 f"{command[0]} {command[1]} timed out after {timeout} seconds; "
                 "build process group killed"
             )
-        if result.returncode:
-            raise DeploymentError(
+        if result.returncode and check:
+            error = DeploymentError(
                 f"{command[0]} {command[1]} failed (exit {result.returncode})"
             )
+            error.details = (output + errors).strip()[-300:]
+            raise error
         return output.strip()
 
     def git(self, *args):
@@ -402,7 +408,29 @@ class Deployer:
         try:
             return self.run(command, capture=True)
         except (DeploymentError, OSError) as error:
+            details = getattr(error, "details", "")
+            return f"({error})" + (f"\n{details}" if details else "")
+
+    def largest_folders(self, path, count=8):
+        # du exits nonzero on folders macOS privacy settings hide; its totals still count.
+        try:
+            output = self.run(
+                ["du", "-x", "-k", "-d", "1", str(path)],
+                capture=True, check=False, timeout=DU_TIMEOUT,
+            )
+        except (DeploymentError, OSError) as error:
             return f"({error})"
+        sizes = sorted(
+            (
+                (int(size), name) for size, _, name in
+                (line.partition("\t") for line in output.splitlines())
+                if size.isdigit() and name != str(path)
+            ),
+            reverse=True,
+        )
+        return "\n".join(
+            f"{size / 1024 ** 2:6.1f}G {Path(name).name}" for size, name in sizes[:count]
+        ) or "(nothing readable)"
 
     def free_docker_space(self):
         # Only rebuildable data: dangling images left by earlier deploys and the build
@@ -423,9 +451,22 @@ class Deployer:
             service for service in services
             if not re.search(rf"^{service}: Up .*\(healthy\)", statuses, re.MULTILINE)
         ]
+        home = Path.home()
         sections = [
             "Containers:\n" + statuses,
             "Host disk:\n" + self.try_run(["df", "-h", str(self.repo)]),
+            f"Largest in {home}:\n" + self.largest_folders(home),
+            "Largest in ~/Library:\n" + self.largest_folders(home / "Library"),
+            "Docker Desktop disk image and deploy backups:\n" + self.try_run(
+                ["du", "-sh", str(home / DOCKER_DESKTOP_DATA), str(self.backups)]
+            ),
+        ]
+        docker = self.try_run(["docker", "info", "--format", "{{.ServerVersion}}"])
+        if docker.startswith("("):
+            # Without a daemon every other Docker probe fails the same way.
+            sections.append("Docker daemon:\n" + docker)
+            return fit_tail("\n\n".join(sections), NTFY_BODY_LIMIT)
+        sections += [
             # A container's root filesystem shows how full Docker's own disk is.
             "Docker disk:\n" + self.try_run([
                 "docker", "run", "--rm", "--pull", "never", "--entrypoint", "df",
