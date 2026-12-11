@@ -347,6 +347,24 @@ PATH=/usr/local/bin:/usr/bin:/bin
 The same lock prevents overlapping runs if a build takes longer than a minute. Logs go into
 the state directory; cron can also send stderr through its configured local mail delivery.
 
+### Restart the stack remotely
+
+To restart the containers without access to the host, change the token in
+`scripts/restart-request` (letters, digits, `-`, `_`, `.`, `:`; for example the date) and merge it
+to the deployment branch. The poll that pulls the change still runs the previous `deploy.py`,
+so the restart happens on the following poll, usually within two minutes. The deployer:
+
+1. Records the token in `<state-dir>/restart-handled` first, so each token restarts only once,
+   even if the restart fails.
+2. Writes `docker compose ps --all` and the last 200 log lines of `db`, `api` and `web` to
+   `deploy.log`.
+3. Recreates `db`, `api` and `web` from their existing images (`up -d --no-build --force-recreate
+   --wait`). Data stays in the volume. `cloudflared` is left alone.
+4. Sends the result through ntfy, if configured, and then continues with the normal poll.
+
+This needs a running Docker Desktop and the polling job. It cannot restart a host that is
+frozen or asleep.
+
 ### Test the deployment script
 
 These tests mock deployment operations and use a temporary Git repository for checkout checks.

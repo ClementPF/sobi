@@ -20,6 +20,11 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
+# Changing this file's token on the deployed branch makes the poller recreate the stack once.
+RESTART_REQUEST = Path("scripts/restart-request")
+RESTART_SERVICES = ("db", "api", "web")
+
+
 class DeploymentError(Exception):
     pass
 
@@ -92,16 +97,18 @@ class NtfyNotifier:
             if service in components:
                 version = components[service].removeprefix("sha256:")[:12]
                 lines.append(f"{label}: {version}")
+        return self.send_message(f"Sobi updated: {' and '.join(names)}", "\n".join(lines))
+
+    def send_message(self, title, body):
         headers = {
             "Content-Type": "text/plain; charset=utf-8",
-            "Title": f"Sobi updated: {' and '.join(names)}",
+            "Title": title,
             "Tags": "sobi,deploy",
         }
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         request = Request(
-            self.url, data="\n".join(lines).encode("utf-8"),
-            headers=headers, method="POST",
+            self.url, data=body.encode("utf-8"), headers=headers, method="POST",
         )
         try:
             with build_opener(NoRedirect()).open(request, timeout=5) as response:
@@ -116,7 +123,7 @@ class NtfyNotifier:
                 type(error).__name__,
             )
             return False
-        self.logger.info("ntfy deployment notification delivered")
+        self.logger.info("ntfy notification delivered")
         return True
 
 
@@ -227,13 +234,16 @@ class Deployer:
             temporary.unlink(missing_ok=True)
 
     def record_success(self, target):
-        fd, temporary = tempfile.mkstemp(prefix="deployed-", dir=self.state)
+        self.write_text(self.state / "deployed-commit", target + "\n")
+
+    def write_text(self, path, text):
+        fd, temporary = tempfile.mkstemp(prefix=path.name + "-", dir=path.parent)
         try:
-            with os.fdopen(fd, "w") as marker:
-                marker.write(target + "\n")
-                marker.flush()
-                os.fsync(marker.fileno())
-            os.replace(temporary, self.state / "deployed-commit")
+            with os.fdopen(fd, "w") as output:
+                output.write(text)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, path)
         finally:
             Path(temporary).unlink(missing_ok=True)
 
@@ -339,6 +349,42 @@ class Deployer:
                 "successful deployment is unchanged."
             )
 
+    def handle_restart_request(self):
+        request = self.repo / RESTART_REQUEST
+        if not request.exists():
+            return
+        token = request.read_text().strip()
+        handled = self.state / "restart-handled"
+        if handled.exists() and handled.read_text().strip() == token:
+            return
+        if not re.fullmatch(r"[-_.:A-Za-z0-9]{1,64}", token):
+            self.logger.warning("Ignoring invalid restart request in %s", RESTART_REQUEST)
+            return
+        # Record first: a failing restart must not repeat on every poll.
+        self.write_text(handled, token + "\n")
+        services = list(RESTART_SERVICES)
+        self.logger.info("Restart request %s: recreating %s", token, ", ".join(services))
+        try:
+            # Keep the state before the restart in deploy.log for diagnosis.
+            self.run(self.compose + ["ps", "--all"])
+            self.run(self.compose + ["logs", "--no-color", "--tail", "200", *services])
+            self.run(
+                self.compose
+                + [
+                    "up", "-d", "--no-build", "--force-recreate", "--wait",
+                    "--wait-timeout", str(self.health_timeout), *services,
+                ]
+            )
+            outcome = "all services are healthy."
+            self.logger.info("Restart request %s: %s", token, outcome)
+        except DeploymentError as error:
+            outcome = f"failed ({error}). See deploy.log."
+            self.logger.error("Restart request %s %s", token, outcome)
+        if self.notifier:
+            self.notifier.send_message(
+                f"Sobi restart {token}", f"Recreated {', '.join(services)}: {outcome}"
+            )
+
     def deploy(self):
         # State must not accidentally suppress deployments for another checkout.
         binding = self.state / "checkout"
@@ -359,6 +405,9 @@ class Deployer:
             ) from error
         marker = self.state / "deployed-commit"
         self.flush_notifications()
+        # Before the already-deployed exit: the poll that fast-forwards to a new request
+        # still runs the previous deploy.py, so the request is acted on by a later poll.
+        self.handle_restart_request()
         if marker.exists() and marker.read_text().strip() == target:
             self.logger.info("Already deployed %s; nothing to do", target)
             return
