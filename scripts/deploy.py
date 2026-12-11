@@ -31,10 +31,19 @@ DOCKER_DESKTOP_DATA = Path("Library/Containers/com.docker.docker/Data/vms/0/data
 DU_TIMEOUT = 180
 DOCKER_INFO = ["docker", "info", "--format", "{{.ServerVersion}}"]
 DOCKER_START_TIMEOUT = 240
-CLEAR_EMPTY_PG_LOCK = (
+# Postgres refuses to start when postmaster.pid's first line is not a PID ("bogus data in
+# lock file"); a crash on a full disk leaves it zero-filled. A file with a real PID is left for
+# Postgres, which checks itself whether that process is still alive.
+CLEAR_STALE_PG_LOCK = (
     'lock="$PGDATA/postmaster.pid"; '
-    'if [ -f "$lock" ] && [ ! -s "$lock" ]; then rm "$lock" && echo "Removed empty $lock"; '
-    'else echo "No empty postmaster.pid to remove"; fi'
+    'if [ ! -f "$lock" ]; then echo "No postmaster.pid"; exit 0; fi; '
+    'echo "postmaster.pid is $(wc -c < "$lock") bytes, starting:"; '
+    'head -c 32 "$lock" | od -c | head -n 2; '
+    'pid=$(head -n 1 "$lock" | tr -d "\\000"); '
+    'case "$pid" in '
+    '""|*[!0-9]*) rm "$lock" && echo "Removed postmaster.pid without a valid PID" ;; '
+    '*) echo "Kept postmaster.pid with PID $pid" ;; '
+    'esac'
 )
 MIN_REPORTED_KB = 100 * 1024
 # The usual space hogs on a Mac, measured one by one: a single scan of the home folder
@@ -403,7 +412,7 @@ class Deployer:
         self.try_run(self.compose + ["logs", "--no-color", "--tail", "200", *services])
         self.ensure_docker_running()
         self.free_docker_space()
-        self.clear_empty_postgres_lock()
+        lock_cleanup = self.clear_stale_postgres_lock()
         try:
             self.run(
                 self.compose
@@ -414,7 +423,7 @@ class Deployer:
             )
         except DeploymentError as error:
             self.logger.error("Restart request %s failed: %s", token, error)
-            report = self.restart_diagnostics(services)
+            report = self.restart_diagnostics(services, lock_cleanup)
             self.logger.error("Restart diagnostics:\n%s", report)
             if self.notifier:
                 self.notifier.send_message(f"Sobi restart {token} failed", report)
@@ -480,16 +489,17 @@ class Deployer:
             return output
         return f"{sum('com.apple' in line for line in output.splitlines())} local snapshots"
 
-    def clear_empty_postgres_lock(self):
-        # A disk that fills up while Postgres runs can leave an empty postmaster.pid, and
-        # Postgres then refuses to start ("bogus data in lock file"). With db stopped, an
-        # empty lock file cannot belong to a live server; anything else is left alone.
-        self.logger.info("%s", self.try_run(self.compose + ["stop", "db"]))
-        self.logger.info("%s", self.try_run(
+    def clear_stale_postgres_lock(self):
+        # db must be stopped first, so no live server can own the lock file.
+        stopped = self.try_run(self.compose + ["stop", "db"])
+        cleared = self.try_run(
             self.compose
             + ["run", "--rm", "--no-deps", "-T", "--entrypoint", "sh", "db", "-c",
-               CLEAR_EMPTY_PG_LOCK]
-        ))
+               CLEAR_STALE_PG_LOCK]
+        )
+        output = "\n".join(line for line in (stopped, cleared) if line)
+        self.logger.info("Postgres lock cleanup:\n%s", output)
+        return output
 
     def free_docker_space(self):
         # Only rebuildable data: dangling images left by earlier deploys and the build
@@ -501,7 +511,7 @@ class Deployer:
         ):
             self.logger.info("%s", self.try_run(command))
 
-    def restart_diagnostics(self, services):
+    def restart_diagnostics(self, services, lock_cleanup):
         statuses = self.try_run(
             self.compose
             + ["ps", "--all", "--format", "{{.Service}}: {{.Status}}", *services]
@@ -513,6 +523,7 @@ class Deployer:
         home = Path.home()
         sections = [
             "Containers:\n" + statuses,
+            "Postgres lock cleanup:\n" + (lock_cleanup or "(no output)"),
             "APFS volumes (one shared disk):\n"
             + self.try_run(["df", "-h", *APFS_VOLUMES], check=False),
             "Swap: " + self.try_run(["sysctl", "-n", "vm.swapusage"]),

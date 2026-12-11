@@ -363,9 +363,11 @@ so the restart happens on the following poll, usually within two minutes. The de
 4. Frees Docker disk space that can be rebuilt: dangling images left by earlier deploys
    (`docker image prune`) and the build cache (`docker builder prune`). Tagged images,
    containers and volumes are kept. The next deploy rebuilds without cache.
-5. Stops `db` and removes `postmaster.pid` from its data folder **only if that file is empty**.
-   A disk that fills up while Postgres runs can leave it empty, and Postgres then refuses to
-   start with `bogus data in lock file`. Nothing else in the data folder is touched.
+5. Stops `db` and removes `postmaster.pid` from its data folder **only if its first line is not a
+   process ID**. A crash on a full disk can leave the file zero-filled, and Postgres then refuses
+   to start with `bogus data in lock file`. A lock file with a real PID is kept: Postgres checks
+   itself whether that process still runs. Nothing else in the data folder is touched, and the
+   step's output (file size, first bytes, what it did) is included in a failure notification.
 6. Recreates `db`, `api` and `web` from their existing images (`up -d --no-build --force-recreate
    --wait`). Data stays in the volume. `cloudflared` is left alone.
 7. Sends the result through ntfy, if configured, and then continues with the normal poll. When
