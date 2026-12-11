@@ -363,9 +363,12 @@ so the restart happens on the following poll, usually within two minutes. The de
 4. Frees Docker disk space that can be rebuilt: dangling images left by earlier deploys
    (`docker image prune`) and the build cache (`docker builder prune`). Tagged images,
    containers and volumes are kept. The next deploy rebuilds without cache.
-5. Recreates `db`, `api` and `web` from their existing images (`up -d --no-build --force-recreate
+5. Stops `db` and removes `postmaster.pid` from its data folder **only if that file is empty**.
+   A disk that fills up while Postgres runs can leave it empty, and Postgres then refuses to
+   start with `bogus data in lock file`. Nothing else in the data folder is touched.
+6. Recreates `db`, `api` and `web` from their existing images (`up -d --no-build --force-recreate
    --wait`). Data stays in the volume. `cloudflared` is left alone.
-6. Sends the result through ntfy, if configured, and then continues with the normal poll. When
+7. Sends the result through ntfy, if configured, and then continues with the normal poll. When
    the restart fails, the message carries diagnostics that fit in one notification: each
    container's status, every APFS volume's usage (swap included), swap and local Time Machine
    snapshots, the size of Docker Desktop's disk image, the deploy backups and the usual large
